@@ -309,6 +309,108 @@ internal final class ProtocolTests: XCTestCase {
 
     // MARK: - Notification Tests
 
+    func testSessionUpdatesFinishInOrderWhileFirstHandlerIsSuspended() async throws {
+        let transport = MockTransport()
+        let proto = Protocol(transport: transport)
+        let started = expectation(description: "First handler started")
+        let first = expectation(description: "First handler returned")
+        let second = expectation(description: "Second handler ran")
+        let (gate, release) = AsyncStream<Void>.makeStream()
+
+        await proto.onNotification(method: "session/update") { notification in
+            if notification.params == .int(1) {
+                started.fulfill()
+                for await _ in gate {}
+                first.fulfill()
+            } else {
+                second.fulfill()
+            }
+        }
+        try await proto.start()
+        transport.simulateNotification(method: "session/update", params: .int(1))
+        await fulfillment(of: [started], timeout: 2)
+        transport.simulateNotification(method: "session/update", params: .int(2))
+
+        // Give a concurrent handler a chance to overtake the suspended one
+        try await Task.sleep(nanoseconds: 50_000_000)
+        release.finish()
+        await fulfillment(of: [first, second], timeout: 2, enforceOrder: true)
+        await proto.close()
+    }
+
+    func testNotificationHandlerCanAwaitAResponse() async throws {
+        let pair = PipeTransport.createPair()
+        let client = Protocol(transport: pair.client)
+        let agent = Protocol(transport: pair.agent)
+        let finished = expectation(description: "Handler received its reply")
+        await agent.onRequest(method: "test/read") { _ in .string("reply") }
+        await client.onNotification(method: "session/update") { [weak client] _ in
+            do {
+                let response = try await client?.sendRequest(method: "test/read", timeoutSeconds: 2)
+                XCTAssertEqual(response?.result, .string("reply"))
+            } catch {
+                XCTFail("Request failed: \(error)")
+            }
+            finished.fulfill()
+        }
+        try await client.start()
+        try await agent.start()
+        try await agent.sendNotification(method: "session/update")
+        await fulfillment(of: [finished], timeout: 3)
+        await client.close()
+        await agent.close()
+    }
+
+    func testTransportEndDrainsReceivedNotifications() async throws {
+        let transport = MockTransport()
+        let proto = Protocol(transport: transport)
+        let first = expectation(description: "First update delivered")
+        let last = expectation(description: "Final update delivered")
+        await proto.onNotification(method: "session/update") { notification in
+            if notification.params == .int(1) {
+                first.fulfill()
+            } else {
+                last.fulfill()
+            }
+        }
+        try await proto.start()
+        transport.simulateNotification(method: "session/update", params: .int(1))
+        transport.simulateNotification(method: "session/update", params: .int(2))
+        await transport.close()
+
+        await fulfillment(of: [first, last], timeout: 2, enforceOrder: true)
+        await proto.close()
+    }
+
+    func testCancellationBypassesQueuedNotificationsAndCloseStopsDelivery() async throws {
+        let transport = MockTransport()
+        let proto = Protocol(transport: transport)
+        let started = expectation(description: "First update started")
+        let cancelled = expectation(description: "Session cancellation received")
+        let stopped = expectation(description: "Worker cancelled")
+        let (gate, release) = AsyncStream<Void>.makeStream()
+        defer { release.finish() }
+
+        await proto.onNotification(method: "session/update") { notification in
+            guard notification.params == .int(1) else {
+                return XCTFail("Queued update ran during shutdown")
+            }
+            started.fulfill()
+            for await _ in gate {}
+            XCTAssertTrue(Task.isCancelled)
+            stopped.fulfill()
+        }
+        await proto.onNotification(method: "session/cancel") { _ in cancelled.fulfill() }
+        try await proto.start()
+        transport.simulateNotification(method: "session/update", params: .int(1))
+        await fulfillment(of: [started], timeout: 2)
+        transport.simulateNotification(method: "session/update", params: .int(2))
+        transport.simulateNotification(method: "session/cancel")
+        await fulfillment(of: [cancelled], timeout: 2)
+        await proto.close()
+        await fulfillment(of: [stopped], timeout: 2)
+    }
+
     func testNotificationHandlerRegistration() async throws {
         let transport = MockTransport()
         let proto = Protocol(transport: transport)

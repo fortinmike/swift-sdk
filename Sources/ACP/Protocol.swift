@@ -114,6 +114,9 @@ public actor Protocol {
     /// Message processing task
     private var messageTask: Task<Void, Never>?
 
+    private typealias NotificationWork = @Sendable () async -> Void
+    private var notificationTask: Task<Void, Never>?
+
     /// Default timeout in seconds
     private let defaultTimeoutSeconds: TimeInterval
 
@@ -162,9 +165,17 @@ public actor Protocol {
         // Start transport
         try await transport.start()
 
-        // Start message processing
+        // Deliver updates in wire order without blocking replies that their handlers may await
+        let (stream, queue) = AsyncStream<NotificationWork>.makeStream()
+        notificationTask = Task {
+            for await work in stream {
+                guard !Task.isCancelled else { break }
+                await work()
+            }
+        }
         messageTask = Task { [weak self] in
-            await self?.processMessages()
+            defer { queue.finish() }
+            await self?.processMessages(notifications: queue)
         }
     }
 
@@ -178,6 +189,8 @@ public actor Protocol {
         // Cancel message processing
         messageTask?.cancel()
         messageTask = nil
+        notificationTask?.cancel()
+        notificationTask = nil
 
         // Cancel all timeout tasks
         for (_, task) in pendingTimeoutTasks {
@@ -430,6 +443,8 @@ public actor Protocol {
     // MARK: - Notification Handling
 
     /// Registers a handler for notifications with a specific method name.
+    /// Notifications other than cancellation run sequentially per connection.
+    /// A handler may await a response, but must not wait for a later queued notification.
     ///
     /// - Parameters:
     ///   - method: The method name to handle
@@ -463,7 +478,7 @@ public actor Protocol {
     }
 
     /// Processes incoming messages from the transport.
-    private func processMessages() async {
+    private func processMessages(notifications: AsyncStream<NotificationWork>.Continuation) async {
         for await message in transport.messages {
             switch message {
             case .request(let request):
@@ -476,7 +491,7 @@ public actor Protocol {
                 await handleError(error)
 
             case .notification(let notification):
-                await handleNotification(notification)
+                await handleNotification(notification, queue: notifications)
             }
         }
 
@@ -611,7 +626,10 @@ public actor Protocol {
     }
 
     /// Handles an incoming notification.
-    private func handleNotification(_ notification: JsonRpcNotification) async {
+    private func handleNotification(
+        _ notification: JsonRpcNotification,
+        queue: AsyncStream<NotificationWork>.Continuation
+    ) async {
         // Always process built-in $/cancel_request cancellation in addition to any registered handler
         if notification.method == "$/cancel_request" {
             await handleCancelRequest(notification)
@@ -622,9 +640,11 @@ public actor Protocol {
             return
         }
 
-        // Invoke handler in separate task to avoid blocking message loop
-        Task {
-            await handler(notification)
+        // Cancellation must be able to interrupt the work an earlier handler is awaiting
+        if notification.method == "$/cancel_request" || notification.method == "session/cancel" {
+            Task { await handler(notification) }
+        } else {
+            queue.yield { await handler(notification) }
         }
     }
 
