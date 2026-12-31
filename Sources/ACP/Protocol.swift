@@ -89,6 +89,7 @@ public actor Protocol {
 
     /// The underlying transport for message exchange
     private let transport: Transport
+    private let handlerActor: (any Actor)?
 
     /// Request ID counter (auto-incrementing)
     private var nextRequestId: Int = 1
@@ -102,20 +103,20 @@ public actor Protocol {
     /// Pending incoming requests being processed (requests we received)
     private var pendingIncomingRequests: [RequestId: Task<Void, Never>] = [:]
 
-    /// Registered notification handlers by method name
-    private var notificationHandlers: [String: @Sendable (JsonRpcNotification) async -> Void] = [:]
-
-    /// Registered request handlers by method name
-    private var requestHandlers: [String: @Sendable (JsonRpcRequest) async throws -> JsonValue] = [:]
+    /// One handoff per incoming message. Resuming it allows the reader to dispatch the next message.
+    private typealias HandlerStart = CheckedContinuation<Void, Never>
+    private typealias NotificationHandler = nonisolated(nonsending) @Sendable (JsonRpcNotification) async -> Void
+    private typealias RequestHandler = nonisolated(nonsending) @Sendable (JsonRpcRequest) async throws -> JsonValue
+    private var notificationHandlers: [String: NotificationHandler] = [:]
+    private var requestHandlers: [String: RequestHandler] = [:]
+    private var pendingNotifications: [Int: Task<Void, Never>] = [:]
+    private var nextNotificationId = 0
 
     /// Continuation for the error stream
     private var errorContinuation: AsyncStream<ProtocolError>.Continuation?
 
     /// Message processing task
     private var messageTask: Task<Void, Never>?
-
-    private typealias NotificationWork = @Sendable () async -> Void
-    private var notificationTask: Task<Void, Never>?
 
     /// Default timeout in seconds
     private let defaultTimeoutSeconds: TimeInterval
@@ -134,14 +135,18 @@ public actor Protocol {
     ///
     /// - Parameters:
     ///   - transport: The transport to use for message exchange
+    ///   - handlerActor: Actor on which handlers start. Defaults to this protocol instance.
+    ///     The connection retains a supplied actor. Avoid passing an actor that owns this connection.
     ///   - defaultTimeoutSeconds: Default timeout for requests in seconds (default: 30)
     ///   - gracefulCancellationTimeoutSeconds: Timeout for waiting for graceful cancellation (default: 1)
     public init(
         transport: Transport,
+        handlerActor: (any Actor)? = nil,
         defaultTimeoutSeconds: TimeInterval = 30,
         gracefulCancellationTimeoutSeconds: TimeInterval = 1
     ) {
         self.transport = transport
+        self.handlerActor = handlerActor
         self.defaultTimeoutSeconds = defaultTimeoutSeconds
         self.gracefulCancellationTimeoutSeconds = gracefulCancellationTimeoutSeconds
 
@@ -153,29 +158,15 @@ public actor Protocol {
 
     // MARK: - Lifecycle
 
-    /// Starts the protocol layer.
-    ///
-    /// This method:
-    /// 1. Starts the underlying transport
-    /// 2. Begins processing incoming messages
-    /// 3. Registers the cancel request handler
+    /// Starts the transport and begins processing incoming messages, including cancellation.
     ///
     /// - Throws: ProtocolError if the transport fails to start
     public func start() async throws {
         // Start transport
         try await transport.start()
 
-        // Deliver updates in wire order without blocking replies that their handlers may await
-        let (stream, queue) = AsyncStream<NotificationWork>.makeStream()
-        notificationTask = Task {
-            for await work in stream {
-                guard !Task.isCancelled else { break }
-                await work()
-            }
-        }
         messageTask = Task { [weak self] in
-            defer { queue.finish() }
-            await self?.processMessages(notifications: queue)
+            await self?.processMessages()
         }
     }
 
@@ -189,8 +180,10 @@ public actor Protocol {
         // Cancel message processing
         messageTask?.cancel()
         messageTask = nil
-        notificationTask?.cancel()
-        notificationTask = nil
+        for task in pendingNotifications.values {
+            task.cancel()
+        }
+        pendingNotifications.removeAll()
 
         // Cancel all timeout tasks
         for (_, task) in pendingTimeoutTasks {
@@ -440,32 +433,40 @@ public actor Protocol {
         try await transport.send(message)
     }
 
-    // MARK: - Notification Handling
+    // MARK: - Handler Registration
 
-    /// Registers a handler for notifications with a specific method name.
-    /// Notifications other than cancellation run sequentially per connection.
-    /// A handler may await a response, but must not wait for a later queued notification.
-    ///
-    /// - Parameters:
-    ///   - method: The method name to handle
-    ///   - handler: The async handler to invoke when a notification arrives
+    /// Starts the handler on the connection's handler actor in wire order. Apply ordered
+    /// changes before suspending or switching actors.
     public func onNotification(
         method: String,
-        handler: @escaping @Sendable (JsonRpcNotification) async -> Void
+        handler: nonisolated(nonsending) @escaping @Sendable (JsonRpcNotification) async -> Void
     ) {
         notificationHandlers[method] = handler
     }
 
-    /// Registers a handler for requests with a specific method name.
-    ///
-    /// - Parameters:
-    ///   - method: The method name to handle
-    ///   - handler: The async handler to invoke when a request arrives, returns the result
+    /// Starts the handler in wire order with incoming notifications and requests.
+    /// It can suspend to await a reply without holding up later messages.
     public func onRequest(
         method: String,
-        handler: @escaping @Sendable (JsonRpcRequest) async throws -> JsonValue
+        handler: nonisolated(nonsending) @escaping @Sendable (JsonRpcRequest) async throws -> JsonValue
     ) {
         requestHandlers[method] = handler
+    }
+
+    /// Schedule the reader's continuation on the same actor before invoking the handler.
+    /// That actor can resume the reader only after the handler suspends, returns or throws.
+    private static func deliver<Message: Sendable, Output: Sendable>(
+        _ message: Message,
+        on receiver: isolated any Actor,
+        started: HandlerStart,
+        handler: nonisolated(nonsending) @Sendable (Message) async throws -> Output
+    ) async rethrows -> Output {
+        Task { resumeReader(on: receiver, started: started) }
+        return try await handler(message)
+    }
+
+    private static func resumeReader(on receiver: isolated any Actor, started: HandlerStart) {
+        started.resume()
     }
 
     // MARK: - Private Methods
@@ -478,8 +479,9 @@ public actor Protocol {
     }
 
     /// Processes incoming messages from the transport.
-    private func processMessages(notifications: AsyncStream<NotificationWork>.Continuation) async {
+    private func processMessages() async {
         for await message in transport.messages {
+            guard !Task.isCancelled else { break }
             switch message {
             case .request(let request):
                 await handleRequest(request)
@@ -491,7 +493,7 @@ public actor Protocol {
                 await handleError(error)
 
             case .notification(let notification):
-                await handleNotification(notification, queue: notifications)
+                await handleNotification(notification)
             }
         }
 
@@ -523,63 +525,56 @@ public actor Protocol {
             return
         }
 
-        // Create a task for handling this request so it can be cancelled
-        let requestTask = Task { [weak self] in
-            guard let self = self else { return }
-
-            do {
-                // Execute handler
-                let result = try await handler(request)
-                let response = JsonRpcResponse(id: request.id, result: result)
-                let message = JsonRpcMessage.response(response)
-                try await self.transport.send(message)
-            } catch is CancellationError {
-                // Request was cancelled - send cancelled error response
-                let errorResponse = JsonRpcError(
-                    id: request.id,
-                    error: JsonRpcError.ErrorInfo(
-                        code: -32800, // Request cancelled
-                        message: "Request cancelled",
-                        data: nil
-                    )
-                )
-                let message = JsonRpcMessage.error(errorResponse)
-                do {
-                    try await self.transport.send(message)
-                } catch {
-                    await self.errorContinuation?.yield(.encodingFailed(underlying: error))
-                }
-            } catch {
-                // Handler threw error - send error response
-                // Check for errors that provide their own error code
-                let errorCode = self.jsonRpcErrorCode(for: error)
-                let errorResponse = JsonRpcError(
-                    id: request.id,
-                    error: JsonRpcError.ErrorInfo(
-                        code: errorCode,
-                        message: error.localizedDescription,
-                        data: nil
-                    )
-                )
-                let message = JsonRpcMessage.error(errorResponse)
-                do {
-                    try await self.transport.send(message)
-                } catch {
-                    await self.errorContinuation?.yield(.encodingFailed(underlying: error))
-                }
+        await withCheckedContinuation { started in
+            pendingIncomingRequests[request.id] = Task {
+                await respond(to: request, using: handler, started: started)
+                pendingIncomingRequests[request.id] = nil
             }
-
-            // Remove from pending incoming requests when done
-            await self.removePendingIncomingRequest(requestId: request.id)
         }
-
-        // Track the request task so it can be cancelled
-        pendingIncomingRequests[request.id] = requestTask
     }
 
-    /// Removes a pending incoming request from tracking.
-    private func removePendingIncomingRequest(requestId: RequestId) {
-        pendingIncomingRequests.removeValue(forKey: requestId)
+    private func respond(to request: JsonRpcRequest, using handler: RequestHandler, started: HandlerStart) async {
+        do {
+            // Execute handler
+            let result = try await Self.deliver(request, on: handlerActor ?? self, started: started, handler: handler)
+            let response = JsonRpcResponse(id: request.id, result: result)
+            let message = JsonRpcMessage.response(response)
+            try await transport.send(message)
+        } catch is CancellationError {
+            // Request was cancelled - send cancelled error response
+            let errorResponse = JsonRpcError(
+                id: request.id,
+                error: JsonRpcError.ErrorInfo(
+                    code: -32800, // Request cancelled
+                    message: "Request cancelled",
+                    data: nil
+                )
+            )
+            let message = JsonRpcMessage.error(errorResponse)
+            do {
+                try await transport.send(message)
+            } catch {
+                errorContinuation?.yield(.encodingFailed(underlying: error))
+            }
+        } catch {
+            // Handler threw error - send error response
+            // Check for errors that provide their own error code
+            let errorCode = jsonRpcErrorCode(for: error)
+            let errorResponse = JsonRpcError(
+                id: request.id,
+                error: JsonRpcError.ErrorInfo(
+                    code: errorCode,
+                    message: error.localizedDescription,
+                    data: nil
+                )
+            )
+            let message = JsonRpcMessage.error(errorResponse)
+            do {
+                try await transport.send(message)
+            } catch {
+                errorContinuation?.yield(.encodingFailed(underlying: error))
+            }
+        }
     }
 
     /// Handles an incoming response.
@@ -625,26 +620,20 @@ public actor Protocol {
         }
     }
 
-    /// Handles an incoming notification.
-    private func handleNotification(
-        _ notification: JsonRpcNotification,
-        queue: AsyncStream<NotificationWork>.Continuation
-    ) async {
-        // Always process built-in $/cancel_request cancellation in addition to any registered handler
+    /// Handles an incoming notification without waiting for the handler to finish.
+    private func handleNotification(_ notification: JsonRpcNotification) async {
         if notification.method == "$/cancel_request" {
             await handleCancelRequest(notification)
         }
+        guard let handler = notificationHandlers[notification.method] else { return }
 
-        guard let handler = notificationHandlers[notification.method] else {
-            // Log warning for unhandled notification
-            return
-        }
-
-        // Cancellation must be able to interrupt the work an earlier handler is awaiting
-        if notification.method == "$/cancel_request" || notification.method == "session/cancel" {
-            Task { await handler(notification) }
-        } else {
-            queue.yield { await handler(notification) }
+        let id = nextNotificationId
+        nextNotificationId += 1
+        await withCheckedContinuation { started in
+            pendingNotifications[id] = Task {
+                await Self.deliver(notification, on: handlerActor ?? self, started: started, handler: handler)
+                pendingNotifications[id] = nil
+            }
         }
     }
 

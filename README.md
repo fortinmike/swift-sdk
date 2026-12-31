@@ -4,7 +4,7 @@
 
 # ACP Swift SDK
 
-[![Swift](https://img.shields.io/badge/Swift-6.0+-orange.svg)](https://swift.org)
+[![Swift](https://img.shields.io/badge/Swift-6.2+-orange.svg)](https://swift.org)
 [![Platforms](https://img.shields.io/badge/Platforms-macOS%20|%20iOS%20|%20tvOS%20|%20watchOS-lightgrey.svg)](https://swift.org)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 [![CI](https://github.com/aptove/swift-sdk/actions/workflows/tests.yml/badge.svg)](https://github.com/aptove/swift-sdk/actions/workflows/tests.yml)
@@ -42,9 +42,9 @@ ACP standardizes how AI agents and clients exchange messages, negotiate capabili
 
 ## Requirements
 
-- Swift 6.0+
+- Swift 6.2+
 - macOS 12.0+ / iOS 15.0+ / tvOS 15.0+ / watchOS 8.0+
-- Xcode 16.0+ (for development)
+- Xcode 26.0+ (for development)
 
 ## Installation
 
@@ -452,6 +452,30 @@ V2 has no high-level `AgentConnection`/`ClientConnection` wrappers yet. Both sid
 ```
 
 **V2 lifecycle:** Agent registers handlers via `onRequest(method:requestType:handler:)`. Client calls `request(method:params:responseType:)` and listens for `session/update` notifications via `onNotification(method:)`. See the [V2 quick start](#use-the-v2-protocol) above for a working example.
+
+### Incoming handler order
+
+A connection starts request and notification handlers in wire order. Each handler runs until it suspends or returns. A pending request can therefore wait for user input while later updates, responses and cancellation continue to arrive.
+
+Handlers start on the protocol actor by default. If another actor owns the state you update, select it once when constructing the connection:
+
+```swift
+actor UpdateLog {
+    var entries: [JsonRpcNotification] = []
+
+    func record(_ update: JsonRpcNotification) {
+        entries.append(update)
+    }
+}
+
+let log = UpdateLog()
+let connection = ACPProtocol(transport: transport, handlerActor: log)
+await connection.onNotification(method: "session/update") { update in
+    await log.record(update)
+}
+```
+
+Apply ordered changes before suspending or switching actors. Inline callbacks inherit the selected actor. When storing an async callback before registration, use a `nonisolated(nonsending)` function type to preserve that behavior. The connection retains a supplied actor, so avoid passing an actor that owns the connection.
 
 ## Testing
 

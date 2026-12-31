@@ -621,7 +621,7 @@ public actor ClientConnection {
 
     private func registerFileSystemHandlers() async {
         guard let fsOps = client as? FileSystemOperations else { return }
-        let readHandler: @Sendable (ReadTextFileRequest) async throws -> ReadTextFileResponse = { request in
+        let readHandler: nonisolated(nonsending) @Sendable (ReadTextFileRequest) async throws -> ReadTextFileResponse = { request in
             try await fsOps.readTextFile(
                 path: request.path,
                 line: request.line,
@@ -629,7 +629,7 @@ public actor ClientConnection {
                 meta: request._meta
             )
         }
-        let writeHandler: @Sendable (WriteTextFileRequest) async throws -> WriteTextFileResponse = { request in
+        let writeHandler: nonisolated(nonsending) @Sendable (WriteTextFileRequest) async throws -> WriteTextFileResponse = { request in
             try await fsOps.writeTextFile(
                 path: request.path,
                 content: request.content,
@@ -687,7 +687,7 @@ public actor ClientConnection {
                 meta: request._meta
             )
         }
-        let waitHandler: @Sendable (WaitForTerminalExitRequest) async throws -> WaitForTerminalExitResponse = { request in
+        let waitHandler: nonisolated(nonsending) @Sendable (WaitForTerminalExitRequest) async throws -> WaitForTerminalExitResponse = { request in
             try await termOps.terminalWaitForExit(
                 sessionId: request.sessionId,
                 terminalId: request.terminalId,

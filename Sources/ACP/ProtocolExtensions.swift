@@ -281,7 +281,7 @@ extension Protocol {
 
     // MARK: - Request Handlers
 
-    /// Register a typed handler for incoming requests from the agent.
+    /// Starts a typed handler on the connection's handler actor in wire order.
     ///
     /// - Parameters:
     ///   - method: The method name to handle
@@ -290,32 +290,30 @@ extension Protocol {
     public func onRequest<P: Decodable, R: Encodable>(
         method: String,
         requestType: P.Type,
-        handler: @escaping @Sendable (P) async throws -> R
+        handler: nonisolated(nonsending) @escaping @Sendable (P) async throws -> R
     ) {
-        onRequest(method: method) { request in
-            // Decode request params
-            let params: P
-            if let paramsValue = request.params {
-                let data = try JSONEncoder().encode(paramsValue)
-                params = try JSONDecoder().decode(P.self, from: data)
-            } else {
+        let adapter = TypedRequestHandler(handler: handler)
+        onRequest(method: method, handler: adapter.handle)
+    }
+
+    // Keep the typed handler on the selected actor through decoding and invocation.
+    private struct TypedRequestHandler<P: Decodable, R: Encodable>: Sendable {
+        let handler: nonisolated(nonsending) @Sendable (P) async throws -> R
+
+        @Sendable nonisolated(nonsending) func handle(_ request: JsonRpcRequest) async throws -> JsonValue {
+            guard let params = request.params else {
                 throw ProtocolError.decodingFailed(underlying: NSError(
                     domain: "ACP",
                     code: -1,
                     userInfo: [NSLocalizedDescriptionKey: "Missing required params"]
                 ))
             }
-
-            // Execute handler
-            let result = try await handler(params)
-
-            // Encode result as JsonValue
-            let data = try JSONEncoder().encode(result)
-            return try JSONDecoder().decode(JsonValue.self, from: data)
+            let input = try JSONEncoder().encode(params)
+            let result = try await handler(JSONDecoder().decode(P.self, from: input))
+            let output = try JSONEncoder().encode(result)
+            return try JSONDecoder().decode(JsonValue.self, from: output)
         }
     }
-
-    // MARK: - Helper Methods
 
     /// Decode a JsonValue result into a specific type.
     private func decodeResult<T: Decodable>(_ result: JsonValue, as type: T.Type) throws -> T {
